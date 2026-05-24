@@ -1,0 +1,213 @@
+{
+  "project": {
+    "name": "Explainable Anomaly Detection System for Myocardial Ischemia",
+    "topic": "M1",
+    "goal": "Build an explainable ML model that identifies signs of Myocardial Ischemia (ST-segment and T-wave changes) from raw ECG signals, replacing manual expert annotation in continuous 2-hour recordings.",
+    "objectives": [
+      "Detection: Distinguish Normal (N) heartbeats from Ischemic events (ST-elevation/depression, T-wave inversion).",
+      "Localization: Pinpoint abnormal time windows and highlight the ST-segment via Attention Maps.",
+      "Generalization & Explainability: Generalize to unseen patients and provide human-readable reasons for each diagnosis."
+    ],
+    "clinical_context": "Automate the monitoring task of a cardiologist watching a 24-hour ECG monitor — filter thousands of Normal beats, ignore noise, and alert only on sustained ST-T changes indicative of a potential heart attack."
+  },
+
+  "source_database": {
+    "name": "European ST-T Database (EDB)",
+    "acronym": "EDB",
+    "provider": "PhysioNet / MIT-BIH",
+    "url": "https://physionet.org/content/edb/1.0.0/",
+    "license": {
+      "name": "PhysioNet Restricted Health Data License 1.5.0",
+      "spdx": null,
+      "url": "https://physionet.org/content/edb/view-license/1.0.0/",
+      "summary": "Free for non-commercial research and education. Redistribution requires attribution. Commercial use requires separate agreement with PhysioNet.",
+      "citation": "Taddei A, Distante G, Emdin M, Pisherini P, Moody GB, Zeelenberg C, Marchesi C. The European ST-T Database: standard for evaluating systems for the analysis of ST-T changes in ambulatory electrocardiography. Eur Heart J. 1992;13(9):1164-72."
+    },
+    "description": "Annotated 2-hour ambulatory ECG recordings from 90 subjects, collected across multiple European sites. Gold-standard annotations by expert cardiologists marking ST-T changes.",
+    "recording_duration_hours": 2,
+    "num_subjects_total_in_edb": 90,
+    "num_subjects_loaded_in_db": 30,
+    "num_recordings_loaded_in_db": 30
+  },
+
+  "signal_acquisition": {
+    "sampling_rate_hz": 250,
+    "amplitude_resolution_mv_per_lsb": 0.001,
+    "n_channels": 2,
+    "channel_names": ["Lead 1 (V4 or ML2)", "Lead 2 (V5 or ML3)"],
+    "signal_units": "millivolts (mV)",
+    "signal_dtype": "double precision (float64)",
+    "adc_bits": 12,
+    "baseline_value": 0,
+    "gain": 200
+  },
+
+  "database_schema": {
+    "description": "PostgreSQL schema hosted on Supabase (AWS eu-west-1). Optimized for ML workloads with golden indexes for speed.",
+    "host": "aws-0-eu-west-1.pooler.supabase.com",
+    "port": 6543,
+    "db": "postgres",
+    "tables": {
+      "subjects": {
+        "description": "One row per patient/subject.",
+        "columns": {
+          "id": "SERIAL PRIMARY KEY — internal integer identifier.",
+          "subject_code": "TEXT — original EDB record ID (e.g., 'e0103')."
+        }
+      },
+      "recordings": {
+        "description": "One row per 2-hour ECG recording.",
+        "columns": {
+          "id": "SERIAL PRIMARY KEY.",
+          "subject_id": "INTEGER FK → subjects.id.",
+          "record_name": "TEXT — EDB record reference (e.g., 'e0103').",
+          "sampling_rate": "INTEGER — samples per second (Hz).",
+          "n_channels": "INTEGER — number of ECG leads.",
+          "duration_seconds": "DOUBLE PRECISION — total recording length in seconds.",
+          "file_path": "TEXT — path to the original source files."
+        }
+      },
+      "signal_windows": {
+        "description": "10-second non-overlapping windows of raw voltage. One row = 10s of ECG from both channels.",
+        "columns": {
+          "id": "SERIAL PRIMARY KEY.",
+          "recording_id": "INTEGER FK → recordings.id.",
+          "start_time": "DOUBLE PRECISION — window start in seconds.",
+          "end_time": "DOUBLE PRECISION — window end in seconds (start + 10).",
+          "signal_1": "DOUBLE PRECISION[] — 2500 voltage samples for Lead 1.",
+          "signal_2": "DOUBLE PRECISION[] — 2500 voltage samples for Lead 2."
+        },
+        "window_size_seconds": 10,
+        "samples_per_window_per_channel": 2500
+      },
+      "annotations": {
+        "description": "Expert cardiologist beat-level and episode-level annotations. Ground truth for ML.",
+        "columns": {
+          "id": "SERIAL PRIMARY KEY.",
+          "recording_id": "INTEGER FK → recordings.id.",
+          "time": "DOUBLE PRECISION — timestamp in seconds.",
+          "type": "TEXT — annotation symbol."
+        }
+      }
+    }
+  },
+
+  "annotation_schema": {
+    "description": "Expert annotations from the European ST-T Database. Ground-truth labels for ML training and evaluation.",
+    "beat_labels": {
+      "N":   { "full_name": "Normal Sinus Beat",                  "clinical_meaning": "Healthy baseline heartbeat from the SA node.",                              "ml_class": "NORMAL",   "use_in_training": true  },
+      "V":   { "full_name": "Ventricular Premature Beat",         "clinical_meaning": "Beat from ventricles. Wide complex. Possible arrhythmia.",                 "ml_class": "ANOMALY",  "use_in_training": true  },
+      "S":   { "full_name": "Supraventricular Beat (uppercase)",  "clinical_meaning": "Early beat from atria or AV node.",                                        "ml_class": "ANOMALY",  "use_in_training": true  },
+      "s":   { "full_name": "Supraventricular Beat (lowercase)",  "clinical_meaning": "Same as S. Merge with S during preprocessing.",                            "ml_class": "ANOMALY",  "use_in_training": true,  "preprocessing": "merge into S" },
+      "I":   { "full_name": "Paced / Idioventricular Beat",       "clinical_meaning": "Artificial pacemaker or idioventricular rhythm.",                          "ml_class": "ANOMALY",  "use_in_training": false, "note": "Too rare (59). Exclude." },
+      "F":   { "full_name": "Fusion Beat",                        "clinical_meaning": "Simultaneous normal + ventricular beat.",                                  "ml_class": "ANOMALY",  "use_in_training": false, "note": "Too rare (5). Exclude."  },
+      "Q":   { "full_name": "Unclassifiable Beat",                "clinical_meaning": "Cannot be classified by annotator.",                                        "ml_class": "UNKNOWN",  "use_in_training": false, "note": "Too rare (3). Exclude."  },
+      "J":   { "full_name": "Nodal Escape Beat",                  "clinical_meaning": "Escape beat from the AV node.",                                            "ml_class": "ANOMALY",  "use_in_training": false, "note": "Too rare (1). Exclude."  },
+      "+":   { "full_name": "Rhythm Change Marker",               "clinical_meaning": "General shift in heart rate or rhythm. Not a beat itself.",                "ml_class": "CONTEXT",  "use_in_training": false },
+      "~":   { "full_name": "Artifact / Noise",                   "clinical_meaning": "Signal corruption — motion artifact, electrode detachment, etc.",          "ml_class": "NOISE",    "use_in_training": false, "note": "EXCLUDE all windows overlapping this annotation." },
+      "\"":  { "full_name": "Unknown Comment Marker",             "clinical_meaning": "Non-standard annotation found in raw data.",                               "ml_class": "UNKNOWN",  "use_in_training": false, "note": "Extremely rare (1). Exclude." }
+    },
+    "episode_labels": {
+      "T":    { "full_name": "T-Wave Change",         "clinical_meaning": "T-wave inversion or morphological change. Secondary ischemia signature.", "ml_class": "ISCHEMIA",       "use_in_training": true,  "target_for_detection": true  },
+      "(" :   { "full_name": "ST-Episode Start",      "clinical_meaning": "Start of an ST-segment change episode.",                                  "ml_class": "ISCHEMIA_START", "use_in_training": true,  "target_for_detection": true  },
+      ")":    { "full_name": "ST-Episode End",         "clinical_meaning": "End of an ST-segment change episode.",                                   "ml_class": "ISCHEMIA_END",   "use_in_training": true,  "target_for_detection": true  },
+      "stch": { "full_name": "ST-Segment Change",     "clinical_meaning": "ST deviation (elevation or depression). Primary ischemia signature.",     "ml_class": "ISCHEMIA",       "use_in_training": true,  "target_for_detection": true  }
+    }
+  },
+
+  "baseline_statistics": {
+    "_source": "Queried directly from PostgreSQL database — 2026-05-01",
+    "subjects": {
+      "total_in_db": 30,
+      "total_in_full_edb": 90,
+      "coverage_percent": 33.33
+    },
+    "recordings": {
+      "total": 30,
+      "sampling_rate_hz": 250,
+      "n_channels": 2,
+      "duration_seconds_avg": 7200,
+      "duration_seconds_min": 7200,
+      "duration_seconds_max": 7200,
+      "duration_hours": 2.0,
+      "record_names": [
+        "e0103","e0104","e0105","e0106","e0107","e0108","e0110","e0111",
+        "e0112","e0113","e0114","e0115","e0116","e0117","e0118","e0119",
+        "e0120","e0121","e0122","e0123","e0124","e0125","e0126","e0127",
+        "e0128","e0129","e0130","e0131","e0132","e0133"
+      ]
+    },
+    "signal_windows": {
+      "windows_per_recording": 720,
+      "total_windows_all_recordings": 21600,
+      "window_size_seconds": 10,
+      "first_window_start_seconds": 0,
+      "last_window_end_seconds": 7200,
+      "window_classes": {
+        "NORMAL_WINDOW": {
+          "count": 21600,
+          "note": "Windows with no ischemic or noisy annotation."
+        },
+        "ISCHEMIC_WINDOW": {
+          "count": 608,
+          "percentage_of_total": 2.81,
+          "note": "Windows containing T, (, ), or stch. POSITIVE CLASS for the ML model."
+        },
+        "NOISY_WINDOW": {
+          "count": 1685,
+          "percentage_of_total": 7.80,
+          "note": "Windows containing ~ (artifact). MUST BE EXCLUDED from training and evaluation."
+        }
+      },
+      "usable_windows_after_noise_exclusion": 20523,
+      "class_imbalance_ratio": "1 ischemic window per ~35.5 normal windows",
+      "imbalance_warning": "Severe class imbalance. Use Focal Loss, weighted BCE, or SMOTE oversampling."
+    },
+    "annotations": {
+      "total_annotations": 235379,
+      "breakdown": {
+        "N":   { "count": 231036, "percentage": 98.15, "ml_use": "NORMAL — negative class" },
+        "~":   { "count": 2243,   "percentage": 0.95,  "ml_use": "NOISE — exclude all overlapping windows" },
+        "T":   { "count": 678,    "percentage": 0.29,  "ml_use": "ISCHEMIA — primary detection target" },
+        "S":   { "count": 627,    "percentage": 0.27,  "ml_use": "ANOMALY — include" },
+        "s":   { "count": 444,    "percentage": 0.19,  "ml_use": "ANOMALY — merge with S" },
+        "V":   { "count": 152,    "percentage": 0.06,  "ml_use": "ANOMALY — include" },
+        "+":   { "count": 130,    "percentage": 0.06,  "ml_use": "CONTEXT — exclude" },
+        "I":   { "count": 59,     "percentage": 0.03,  "ml_use": "EXCLUDE — too rare" },
+        "F":   { "count": 5,      "percentage": 0.00,  "ml_use": "EXCLUDE — too rare" },
+        "Q":   { "count": 3,      "percentage": 0.00,  "ml_use": "EXCLUDE — unclassifiable" },
+        "J":   { "count": 1,      "percentage": 0.00,  "ml_use": "EXCLUDE — too rare" },
+        "\"":  { "count": 1,      "percentage": 0.00,  "ml_use": "EXCLUDE — unknown marker" }
+      }
+    }
+  },
+
+  "ml_pipeline_parameters": {
+    "window_size_seconds": 10,
+    "sampling_rate_hz": 250,
+    "samples_per_window": 2500,
+    "channels": 2,
+    "input_shape": [2500, 2],
+    "positive_class_labels": ["T", "(", ")", "stch"],
+    "negative_class_labels": ["N"],
+    "excluded_labels": ["~", "+", "I", "F", "Q", "J", "\""],
+    "merge_labels": { "s": "S" },
+    "train_val_test_split": {
+      "strategy": "Subject-level split — no subject appears in both train and test sets",
+      "recommended_split": "24 train / 3 val / 3 test  (out of 30 subjects)",
+      "note": "Prevents data leakage. Ensures generalization to unseen patients."
+    },
+    "normalization": {
+      "method": "Z-score per channel per recording",
+      "formula": "(x - mean) / std",
+      "note": "Compute mean and std from training set only. Apply same parameters to val and test."
+    },
+    "class_imbalance_strategy": "Focal Loss or class-weighted BCE recommended. Ratio ~1:35 (ischemic:normal).",
+    "attention_target": "ST-segment region (approx. samples 100–180 per beat at 250 Hz, varies by heart rate)",
+    "explainability_output": "Attention map overlay on raw ECG in mV. Example: 'Anomaly detected due to 0.2mV depression in Lead 1 at the 45th minute.'"
+  },
+
+  "generated_at": "2026-05-01",
+  "version": "1.1.0",
+  "schema_version": "public.subjects + public.recordings + public.signal_windows + public.annotations"
+}

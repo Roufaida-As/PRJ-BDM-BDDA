@@ -1,0 +1,8 @@
+{
+  "threshold": 2.113276481628418,
+  "optimal_individual_threshold": 50.0,
+  "total_windows": 276,
+  "anomalous_windows": 0,
+  "total_subjects": 276,
+  "pathological_predictions": 0
+}
